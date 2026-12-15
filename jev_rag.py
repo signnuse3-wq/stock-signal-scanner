@@ -305,25 +305,26 @@ class JevHallucinationAndGroundingCheck:
             grounded_target = round(price - max(1.5 * atr, (grounded_stop - price) * 1.5), 2)
             flags.append(f"Adjusted bearish target to ${grounded_target:.2f} for positive expectancy")
 
-        # 3. Minimum Risk-to-Reward Ratio Check (1:1 minimum)
+        # 3. Honest Structural Risk-to-Reward Audit (NEVER fabricate fake targets past resistance!)
         risk = max(abs(price - grounded_stop), 0.05)
         reward = max(abs(grounded_target - price), 0.05)
         rr = round(reward / risk, 2)
+        expectancy_passed = rr >= 1.20
 
-        if rr < 1.0:
-            if is_bullish:
-                grounded_target = round(price + (risk * 1.5), 2)
-            else:
-                grounded_target = round(price - (risk * 1.5), 2)
-            flags.append(f"Re-anchored target to ${grounded_target:.2f} to guarantee 1:1.5 R:R minimum")
-            reward = abs(grounded_target - price)
-            rr = round(reward / risk, 2)
+        if not expectancy_passed:
+            flags.append(
+                f"Suboptimal structural R:R ({rr:.2f} < 1.20 floor) against liquidity target ${grounded_target:.2f} — wait for pullback rather than chasing"
+            )
 
         is_verified = (len(flags) == 0)
 
         return {
-            "grounding_passed": True,
-            "status": "VERIFIED_ACCURATE" if is_verified else "CORRECTED_TO_GROUND_TRUTH",
+            "grounding_passed": expectancy_passed,
+            "expectancy_passed": expectancy_passed,
+            "status": (
+                "VERIFIED_ACCURATE" if is_verified
+                else ("SUBOPTIMAL_RR_NO_EDGE" if not expectancy_passed else "CORRECTED_TO_GROUND_TRUTH")
+            ),
             "is_grounded": True,
             "grounded_stop_loss": grounded_stop,
             "grounded_target": grounded_target,
@@ -424,6 +425,7 @@ class JevRAGEngine:
                 "stop_loss": grounded_audit["grounded_stop_loss"],
                 "target": grounded_audit["grounded_target"],
                 "rr_ratio": grounded_audit["verified_rr"],
+                "expectancy_passed": grounded_audit["expectancy_passed"],
                 "entry_bounds": grounded_audit["verified_entry_bounds"]
             },
             "flow_impact": flow_impact

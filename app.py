@@ -278,7 +278,7 @@ def fetch_news_radar(symbol: str, limit: int = 6):
                             "title": t_el.text.strip(),
                             "url": l_el.text.strip() if (l_el is not None and l_el.text) else "#",
                             "source": s_el.text.strip() if (s_el is not None and s_el.text) else "Global Wire",
-                            "snippet": f"[{sym_up}] {t_el.text.strip()} (earnings revenue guidance analyst rating)"
+                            "snippet": f"[{sym_up}] {t_el.text.strip()}"
                         })
         except Exception:
             pass
@@ -498,10 +498,14 @@ def synthesize_multi_feed_signals(tech_score, cur_p, vwap_val, ema20_val, atr_va
         invalidation = f"Plan invalid if price closes beyond structural level ${stop_loss:.2f}"
         action_verdict = "TACTICAL MOMENTUM TRADE"
 
-    # Enforce JEV Grounding & Hallucination Check on final execution targets
+    # Enforce JEV Grounding & Expectancy Check on final execution targets
     grounded_exec = jev_output["grounded_execution"]
     stop_loss = grounded_exec["stop_loss"]
     target = grounded_exec["target"]
+    if not grounded_exec.get("expectancy_passed", True):
+        action_verdict = f"WAIT FOR PULLBACK • SUBOPTIMAL R:R (1:{grounded_exec.get('rr_ratio', 0):.2f} < 1:1.20)"
+        if "Strong" in bias:
+            bias = bias.replace("Strong ", "Cautious ")
 
     score_10 = min(10.0, max(1.0, round(5.0 + total_score, 1)))
 
@@ -537,17 +541,31 @@ def synthesize_multi_feed_signals(tech_score, cur_p, vwap_val, ema20_val, atr_va
 # Analysis Runner
 @st.cache_data(ttl=60)
 def analyze_daytrade(ticker, tf_str, rg_str):
+    from zoneinfo import ZoneInfo
     inv_map = {"5 min": "5m", "15 min": "15m", "1 hour": "60m", "1 Day": "1d"}
     rg_map = {"1 Day": "1d", "5 Days": "5d", "1 Month": "1mo", "1 Year": "1y"}
-    df = yf.download(ticker, period=rg_map.get(rg_str, "5d"), interval=inv_map.get(tf_str, "15m"), progress=False)
+    interval_code = inv_map.get(tf_str, "15m")
+    df = yf.download(ticker, period=rg_map.get(rg_str, "5d"), interval=interval_code, progress=False)
     if df.empty: return None, None
     if isinstance(df.columns, pd.MultiIndex): df.columns = df.columns.get_level_values(0)
 
     df['EMA20'] = df['Close'].ewm(span=20, adjust=False).mean()
-    cum_vol = df['Volume'].cumsum()
-    df['VWAP'] = (df['Volume'] * ((df['High'] + df['Low'] + df['Close']) / 3)).cumsum() / (cum_vol + 1e-9)
+    tp = (df['High'] + df['Low'] + df['Close']) / 3.0
+
+    # Anchor VWAP & Session High/Low/Open to each NY trading day for intraday intervals
+    idx_ny = df.index.tz_convert(ZoneInfo("America/New_York")) if getattr(df.index, "tz", None) is not None else df.index
+    ny_dates = pd.Series(idx_ny.date, index=df.index)
+
+    if interval_code != "1d":
+        pv_cum = (df['Volume'] * tp).groupby(ny_dates).cumsum()
+        v_cum = df['Volume'].groupby(ny_dates).cumsum()
+        df['VWAP'] = pv_cum / (v_cum + 1e-9)
+    else:
+        cum_vol = df['Volume'].cumsum()
+        df['VWAP'] = (df['Volume'] * tp).cumsum() / (cum_vol + 1e-9)
+
     tr = pd.concat([df['High'] - df['Low'], np.abs(df['High'] - df['Close'].shift()), np.abs(df['Low'] - df['Close'].shift())], axis=1).max(axis=1)
-    df['ATR'] = tr.rolling(14).mean()
+    df['ATR'] = tr.ewm(alpha=1.0 / 14.0, adjust=False).mean()
 
     last = df.iloc[-1]
     cur_p = round(float(last['Close']), 2)
@@ -555,19 +573,30 @@ def analyze_daytrade(ticker, tf_str, rg_str):
     ema20_val = round(float(last['EMA20']), 2)
     atr_val = round(float(last['ATR']), 2) if not np.isnan(last['ATR']) else 0.5
 
-    session_open = round(float(df['Open'].iloc[-1]), 2)
-    session_high = round(float(df['High'].tail(16).max()), 2)
-    session_low = round(float(df['Low'].tail(16).min()), 2)
-    prev_close = round(float(df['Close'].iloc[-2]), 2) if len(df) > 1 else cur_p
+    latest_day = ny_dates.iloc[-1]
+    today_bars = df[ny_dates == latest_day]
+    prior_bars = df[ny_dates < latest_day]
+
+    if interval_code != "1d" and not today_bars.empty:
+        session_open = round(float(today_bars['Open'].iloc[0]), 2)
+        session_high = round(float(today_bars['High'].max()), 2)
+        session_low = round(float(today_bars['Low'].min()), 2)
+        prev_close = round(float(prior_bars['Close'].iloc[-1]), 2) if not prior_bars.empty else session_open
+    else:
+        session_open = round(float(df['Open'].iloc[-1]), 2)
+        session_high = round(float(df['High'].iloc[-1]), 2)
+        session_low = round(float(df['Low'].iloc[-1]), 2)
+        prev_close = round(float(df['Close'].iloc[-2]), 2) if len(df) > 1 else cur_p
+
     liq_above = round(float(df['High'].tail(30).max()), 2)
     liq_below = round(float(df['Low'].tail(30).min()), 2)
 
     tech_score = (1.0 if cur_p >= vwap_val else -1.0) + (1.0 if cur_p >= ema20_val else -1.0)
     tech_reasoning = [
-        f"Price {'above' if cur_p >= vwap_val else 'below'} session VWAP (${vwap_val:.2f})",
-        f"Price {'above' if cur_p >= ema20_val else 'below'} 15m EMA20 (${ema20_val:.2f})",
-        f"Buy-side liquidity overhead at ${liq_above:.2f} • Sell-side liquidity below at ${liq_below:.2f}",
-        f"15m ATR ~${atr_val:.2f} (sizing benchmark for 1-2% portfolio risk)"
+        f"Price {'above' if cur_p >= vwap_val else 'below'} NY-session-anchored VWAP (${vwap_val:.2f})",
+        f"Price {'above' if cur_p >= ema20_val else 'below'} {tf_str} EMA20 (${ema20_val:.2f})",
+        f"Session Open ${session_open:.2f} (Prior Day Close ${prev_close:.2f}) • Buy-side liq ${liq_above:.2f} / Sell-side liq ${liq_below:.2f}",
+        f"{tf_str} Wilder ATR ~${atr_val:.2f} (sizing benchmark for 0.5-1.0% intraday desk risk)"
     ]
 
     return df, {
